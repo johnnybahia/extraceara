@@ -53,10 +53,31 @@ def _norm_ascii_(s: str) -> str:
     return s
 
 def _has_vale_refeicao_text_(s: str) -> bool:
-    """True se o texto indicar VALE REFEIÇÃO (variações e pequeno erro 'RRFEI...')."""
-    t = _norm_ascii_(s)
-    t = re.sub(r"[^a-z ]", "", t)
-    return ("vale" in t) and (("refeicao" in t) or ("rrefeicao" in t))
+    """True se o texto indicar exatamente 'VALE REFEIÇÃO' em maiúsculas."""
+    if s is None:
+        return False
+    texto = str(s).strip()
+    # Separar por vírgula e verificar cada parte
+    partes = [p.strip() for p in texto.split(',')]
+    return any('VALE REFEIÇÃO' in p or 'VALE REFEICAO' in p for p in partes)
+
+def _has_inss_text_(s: str) -> bool:
+    """True se o texto contiver exatamente 'INSS' em maiúsculas."""
+    if s is None:
+        return False
+    texto = str(s).strip()
+    # Separar por vírgula e verificar cada parte
+    partes = [p.strip() for p in texto.split(',')]
+    return any('INSS' == p for p in partes)
+
+def _has_sem_vale_transporte_text_(s: str) -> bool:
+    """True se o texto contiver exatamente 'SEM VALE TRANSPORTE' em maiúsculas."""
+    if s is None:
+        return False
+    texto = str(s).strip()
+    # Separar por vírgula e verificar cada parte
+    partes = [p.strip() for p in texto.split(',')]
+    return any('SEM VALE TRANSPORTE' in p for p in partes)
 
 def cell_to_timedelta(value, number_format: str | None):
     import pandas as pd
@@ -374,15 +395,45 @@ def calcular_valores(funcionario, horas50, horas100, df_sal, ws,
                 valor_hora = float(parse_valor(df_sal.iloc[df_sal.index.get_loc(nome), 1]))
             break
 
-    # detectar "VALE REFEIÇÃO" especificamente na COLUNA C (após set_index, C -> columns[1])
+    # detectar flags na COLUNA C (após set_index, C -> columns[1])
     has_vale_refeicao_colC = False
+    has_inss_colC = False
+    has_sem_vale_transporte_colC = False
+
     if matched_nome is not None and len(df_sal.columns) > 1:
         col_c_name = df_sal.columns[1]
         info_c = df_sal.loc[matched_nome, col_c_name]
         has_vale_refeicao_colC = _has_vale_refeicao_text_(info_c)
+        has_inss_colC = _has_inss_text_(info_c)
+        has_sem_vale_transporte_colC = _has_sem_vale_transporte_text_(info_c)
 
     if valor_hora == 0:
         print(f"  AVISO: Valor-hora para '{funcionario}' não encontrado em salarios.xlsx.")
+
+    # Se tem INSS na coluna C, retorna tudo zerado (prioridade máxima)
+    if has_inss_colC:
+        print(f"  Info: '{funcionario}' com INSS na coluna C -> todos os valores zerados.")
+        resultado = {
+            'NOME DO FUNCIONÁRIO': funcionario,
+            'EXTRAS 50%': '00:00',
+            'TOTAL 50%': 0.0,
+            'EXTRAS 100%': '00:00',
+            'TOTAL 100%': 0.0,
+            'DIAS COMPLETOS': 0,
+            'REFEIÇÃO NOTURNA': 0.0,
+            'QTDE 2H+ U': 0,
+            'LANCHE': 0.0,
+            'Contagem Sábado': 0,
+            'Sábado': 0.0,
+            'Contagem Domingo': 0,
+            'Domingo': 0.0,
+            'Contagem Feriado': 0,
+            'Feriado': 0.0,
+            'DIAS ÚTEIS': 0,
+            'VALE TRANSPORTE': 0.0,
+            'TOTAL': 0.0
+        }
+        return resultado
 
     h50 = horas50.total_seconds() / 3600.0
     h100 = horas100.total_seconds() / 3600.0
@@ -404,9 +455,15 @@ def calcular_valores(funcionario, horas50, horas100, df_sal, ws,
 
     # ---- VALE TRANSPORTE ----
     dias_uteis = contar_dias_uteis_coluna_a(ws)
-    nome_especial_ok = (norm_label(NOME_ESPECIAL_VT) in alvo) or (alvo in norm_label(NOME_ESPECIAL_VT))
-    valor_vt_unit = vt_especial if nome_especial_ok else vt_padrao
-    vale_transporte = dias_uteis * valor_vt_unit
+
+    # Se tem "SEM VALE TRANSPORTE" na coluna C, zerar vale transporte
+    if has_sem_vale_transporte_colC:
+        vale_transporte = 0.0
+        print(f"  Info: '{funcionario}' com SEM VALE TRANSPORTE na coluna C -> vale transporte zerado.")
+    else:
+        nome_especial_ok = (norm_label(NOME_ESPECIAL_VT) in alvo) or (alvo in norm_label(NOME_ESPECIAL_VT))
+        valor_vt_unit = vt_especial if nome_especial_ok else vt_padrao
+        vale_transporte = dias_uteis * valor_vt_unit
 
     resultado = {
         'NOME DO FUNCIONÁRIO': funcionario,
