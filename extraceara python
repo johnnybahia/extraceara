@@ -1,0 +1,743 @@
+# -----------------------------------------------------------------------------
+# RELATÓRIO DE HORAS EXTRAS (layout fixo U/V/W/X) + RENOMEAR ARQUIVOS LIDOS
+# Com lanche, refeições extras (Sáb/Dom/Fer detalhadas), VT e DIAS ÚTEIS
+# + 2 ARQUIVOS DE SAÍDA:
+#   1) "VALORES A PAGAR - MM-AAAA.xlsx"
+#   2) "DEPÓSITOS CEARÁ - <Mês por extenso> AAAA.xlsx"
+# OBS: REMOVIDA a coluna "REFEIÇÃO DAS EXTRAS" e sua soma no TOTAL.
+# Regra VR (coluna C em salarios): usar dias úteis com Q>=5:00 para DIAS COMPLETOS × H1.
+# -----------------------------------------------------------------------------
+import os
+import re
+import glob
+import sys
+import datetime
+import unicodedata
+import pandas as pd
+from openpyxl import load_workbook
+from openpyxl.utils import get_column_letter
+from openpyxl.styles import Alignment, Font, Border, Side
+
+# ====== CONST ======
+HEAD_U, HEAD_V, HEAD_W, HEAD_X = "U1", "V1", "W1", "X1"
+CELL_U, CELL_V, CELL_W, CELL_X = "U2", "V2", "W2", "X2"
+EXPECTED_HEADS = {"exu50t", "exs100", "exdom100", "exfer100"}  # normalizados
+
+NOME_ESPECIAL_VT = "JOSE CLAUDENIO MONTEIRO BATIST"  # funcionário com VT de H5
+
+MESES_PT = {
+    1: "Janeiro", 2: "Fevereiro", 3: "Março", 4: "Abril", 5: "Maio", 6: "Junho",
+    7: "Julho", 8: "Agosto", 9: "Setembro", 10: "Outubro", 11: "Novembro", 12: "Dezembro"
+}
+
+def base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+ROOT = base_dir()
+
+def norm_label(s: str) -> str:
+    if s is None:
+        return ""
+    return re.sub(r"\s+", "", str(s).strip().lower())
+
+def _norm_ascii_(s: str) -> str:
+    if s is None:
+        return ""
+    s = str(s)
+    s = unicodedata.normalize("NFD", s)
+    s = s.encode("ascii", "ignore").decode("ascii")
+    s = s.lower()
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+def _has_vale_refeicao_text_(s: str) -> bool:
+    """True se o texto indicar VALE REFEIÇÃO (variações e pequeno erro 'RRFEI...')."""
+    t = _norm_ascii_(s)
+    t = re.sub(r"[^a-z ]", "", t)
+    return ("vale" in t) and (("refeicao" in t) or ("rrefeicao" in t))
+
+def cell_to_timedelta(value, number_format: str | None):
+    import pandas as pd
+    import datetime as dt
+    if value is None:
+        return pd.Timedelta(0)
+    if isinstance(value, dt.timedelta):
+        return pd.Timedelta(seconds=int(value.total_seconds()))
+    if isinstance(value, dt.time):
+        return pd.Timedelta(hours=value.hour, minutes=value.minute, seconds=value.second)
+    if isinstance(value, dt.datetime):
+        extra_days = max(value.day - 1, 0)
+        return pd.Timedelta(hours=extra_days * 24 + value.hour,
+                            minutes=value.minute, seconds=value.second)
+    if isinstance(value, (int, float)):
+        total_seconds = round(float(value) * 24 * 3600)
+        return pd.Timedelta(seconds=int(total_seconds))
+    s = str(value).strip()
+    m = re.search(r'(\d{1,3}):(\d{2})(?::(\d{2}))?$', s)
+    if m:
+        h = int(m.group(1)); mm = int(m.group(2)); ss = int(m.group(3) or 0)
+        return pd.Timedelta(hours=h, minutes=mm, seconds=ss)
+    return pd.Timedelta(0)
+
+def time_to_hours(value):
+    import datetime as dt
+    if value is None:
+        return 0.0
+    if isinstance(value, dt.time):
+        return value.hour + value.minute / 60.0
+    if isinstance(value, dt.datetime):
+        return value.hour + value.minute / 60.0
+    if isinstance(value, dt.timedelta):
+        return value.total_seconds() / 3600.0
+    if isinstance(value, (int, float)):
+        return float(value) * 24.0
+    s = str(value).strip()
+    m = re.match(r'(\d{1,2}):(\d{2})(?::(\d{2}))?$', s)
+    if m:
+        return int(m.group(1)) + int(m.group(2)) / 60.0 + (int(m.group(3)) if m.group(3) else 0)/3600.0
+    return 0.0
+
+def formatar_horas(td):
+    import pandas as pd
+    total_seconds = int(pd.to_timedelta(td).total_seconds())
+    h = total_seconds // 3600
+    m = (total_seconds % 3600) // 60
+    return f"{h:02d}:{m:02d}"
+
+def parse_valor(x):
+    if x is None:
+        return 0.0
+    if isinstance(x, (int, float)):
+        return float(x)
+    s = str(x).strip().replace('R$', '').replace(' ', '')
+    s = s.replace('\u00A0', '')  # NBSP
+    if ',' in s and '.' in s:
+        s = s.replace('.', '').replace(',', '.')
+    elif ',' in s:
+        s = s.replace(',', '.')
+    return float(s or 0)
+
+def parse_valor_hora_coluna(col_series: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(col_series):
+        return col_series.astype(float)
+    return col_series.apply(parse_valor)
+
+def verificar_dias_completos(ws, valor_dia_completo):
+    """Regra ORIGINAL: gate de horário + Q >= 6h + alguma marcação de horário válida no dia."""
+    import datetime as dt
+    tem_horario_apos_15h = False
+    for row in range(3, ws.max_row + 1):
+        cell_b = ws[f'B{row}'].value
+        if cell_b:
+            horas = time_to_hours(cell_b)
+            if horas > 15.0:
+                tem_horario_apos_15h = True
+                break
+    if not tem_horario_apos_15h:
+        return False, 0, 0.0
+    dias_completos = 0
+    for row in range(3, ws.max_row + 1):
+        cell_a = ws[f'A{row}'].value
+        if not cell_a:
+            continue
+        dia_semana = None
+        if isinstance(cell_a, str):
+            su = cell_a.upper()
+            if 'FERIADO' in su or re.search(r'\bFER\b', su):  # evita confundir com FÉRIAS
+                continue
+            if 'SEG' in su: dia_semana = 'seg'
+            elif 'TER' in su: dia_semana = 'ter'
+            elif 'QUA' in su: dia_semana = 'qua'
+            elif 'QUI' in su: dia_semana = 'qui'
+            elif 'SEX' in su: dia_semana = 'sex'
+            elif 'SAB' in su or 'SÁB' in su: dia_semana = 'sab'
+            elif 'DOM' in su: dia_semana = 'dom'
+        elif isinstance(cell_a, dt.datetime):
+            weekday = cell_a.weekday()
+            if weekday > 4:
+                continue
+            dia_semana = ['seg', 'ter', 'qua', 'qui', 'sex', 'sab', 'dom'][weekday]
+        if dia_semana not in ['seg', 'ter', 'qua', 'qui', 'sex']:
+            continue
+        cell_q = ws[f'Q{row}'].value
+        if cell_q:
+            horas_dia = time_to_hours(cell_q)
+            if horas_dia >= 6.0:
+                cell_b = ws[f'B{row}'].value
+                cell_c = ws[f'C{row}'].value
+                cell_d = ws[f'D{row}'].value
+                cell_e = ws[f'E{row}'].value
+                tem_horario_valido = False
+                for cv in [cell_b, cell_c, cell_d, cell_e]:
+                    if cv is not None:
+                        if isinstance(cv, str):
+                            up = cv.strip().upper()
+                            if up and up not in ['ATESTADO', 'FALTA', 'FALTAS', 'FERIAS', 'FÉRIAS', 'LICENCA', 'LICENÇA']:
+                                if ':' in cv or cv.replace(':', '').isdigit():
+                                    tem_horario_valido = True
+                                    break
+                        else:
+                            tem_horario_valido = True
+                            break
+                if tem_horario_valido:
+                    dias_completos += 1
+    return True, dias_completos, dias_completos * valor_dia_completo
+
+# ===== Regra para VALE REFEIÇÃO na COLUNA C: dias úteis com Q >= 5:00 (sem gate) =====
+def verificar_dias_completos_vr(ws, valor_dia_completo):
+    """
+    Para casos com 'VALE REFEIÇÃO' na COLUNA C de salarios:
+      - Conta apenas dias úteis (SEG..SEX) em A3:A
+      - Ignora feriados ('FERIADO'/' FER ' isolado; sem confundir 'FÉRIAS')
+      - Considera dia completo se Q >= 5:00
+      - NÃO usa o gate >15h nem exige marcações B..E
+    """
+    import datetime as dt
+    re_feriado = re.compile(r'\bFERIADO\b|\bFER\b', re.IGNORECASE)
+    dias_completos = 0
+    for row in range(3, ws.max_row + 1):
+        a = ws[f'A{row}'].value
+        if not a:
+            continue
+        is_util = False
+        if isinstance(a, str):
+            su = a.upper()
+            if re_feriado.search(su):
+                continue
+            if any(x in su for x in ['SEG', 'TER', 'QUA', 'QUI', 'SEX']):
+                is_util = True
+        elif isinstance(a, dt.datetime):
+            if a.weekday() <= 4:
+                is_util = True
+        if not is_util:
+            continue
+        q = ws[f'Q{row}'].value
+        if q is None:
+            continue
+        if time_to_hours(q) >= 5.0:
+            dias_completos += 1
+    return dias_completos, dias_completos * valor_dia_completo
+
+# ===== "2h+ / LANCHE": regra atualizada (inclui caso de início noturno) =====
+def contar_2horas_mais(ws, valor_unidade):
+    import datetime as dt
+    re_feriado = re.compile(r'\bFERIADO\b|\bFER\b', re.IGNORECASE)
+    re_dow = re.compile(r'\b(SEG|TER|QUA|QUI|SEX)\b', re.IGNORECASE)
+
+    contador = 0
+    for row in range(3, ws.max_row + 1):
+        val_a = ws[f'A{row}'].value
+        val_b = ws[f'B{row}'].value
+        val_e = ws[f'E{row}'].value
+
+        # Dia útil e não-feriado
+        is_util = False
+        if val_a:
+            if isinstance(val_a, str):
+                su = val_a.upper()
+                if re_feriado.search(su):
+                    continue
+                if re_dow.search(su):
+                    is_util = True
+            elif isinstance(val_a, dt.datetime):
+                if val_a.weekday() <= 4:
+                    is_util = True
+        if not is_util:
+            continue
+
+        b_horas = time_to_hours(val_b)
+        e_horas = time_to_hours(val_e)
+
+        if b_horas >= 21.0:
+            # Caso noturno: só conta se E > 08:59
+            if e_horas > (8 + 59/60):
+                contador += 1
+        else:
+            # Regra base
+            if b_horas <= 6.0:
+                continue
+            in_noite = (19.0 <= e_horas <= 23.9999)
+            in_manha = (4.0 <= e_horas <= 9.0)
+            if in_noite or in_manha:
+                contador += 1
+
+    total = contador * valor_unidade
+    return contador, total
+
+def calcular_refeicoes_extras(ws, valor_h1, valor_h3):
+    """
+    Mantém o detalhamento de Sábado/Domingo/Feriado (contagens e valores).
+    """
+    count_v_h1 = 0
+    count_w_h3 = 0
+    count_fer_x_h3 = 0
+    count_fer_x_h1 = 0
+
+    max_row = ws.max_row
+
+    def is_domingo(row):
+        if row - 1 < 3:
+            return False
+        cell_antes = ws[f'A{row - 1}'].value
+        if not cell_antes:
+            return False
+        return 'SAB' in str(cell_antes).upper()
+
+    for row in range(3, max_row + 1):
+        b_horas = time_to_hours(ws[f'B{row}'].value)
+        a_val = ws[f'A{row}'].value
+        v_horas = time_to_hours(ws[f'V{row}'].value)
+        w_horas = time_to_hours(ws[f'W{row}'].value)
+        x_horas = time_to_hours(ws[f'X{row}'].value)
+
+        is_fer = False
+        if a_val:
+            su = str(a_val).upper()
+            is_fer = bool(re.search(r'\bFERIADO\b|\bFER\b', su))
+
+        if is_fer:
+            if is_domingo(row):
+                if x_horas > 5:
+                    count_fer_x_h3 += 1
+            else:
+                if b_horas >= 13 and x_horas > 5:
+                    count_fer_x_h1 += 1
+            continue
+
+        if b_horas >= 13:
+            if v_horas > 5:
+                count_v_h1 += 1
+            if w_horas > 5:
+                count_w_h3 += 1
+        else:
+            if w_horas > 5:
+                count_w_h3 += 1
+
+    total_v_h1 = count_v_h1 * valor_h1
+    total_w_h3 = count_w_h3 * valor_h3
+    total_fer_x_h3 = count_fer_x_h3 * valor_h3
+    total_fer_x_h1 = count_fer_x_h1 * valor_h1
+
+    return {
+        'count_v_h1': count_v_h1,
+        'total_v_h1': total_v_h1,
+        'count_w_h3': count_w_h3,
+        'total_w_h3': total_w_h3,
+        'count_fer_x_h3': count_fer_x_h3,
+        'count_fer_x_h1': count_fer_x_h1,
+        'total_fer_x_h3': total_fer_x_h3,
+        'total_fer_x_h1': total_fer_x_h1,
+    }
+
+def contar_dias_uteis_coluna_a(ws) -> int:
+    """
+    Conta linhas de A3:A cujo dia é útil (SEG-SEX), ignorando feriados.
+    Aceita string do tipo '01/09/2025 Seg' ou datetime.
+    """
+    import datetime as dt
+    uteis = 0
+    re_feriado = re.compile(r'\bFERIADO\b|\bFER\b', re.IGNORECASE)
+    re_dow = re.compile(r'\b(SEG|TER|QUA|QUI|SEX)\b', re.IGNORECASE)
+
+    for row in range(3, ws.max_row + 1):
+        val = ws[f'A{row}'].value
+        if not val:
+            continue
+        if isinstance(val, str):
+            su = val.upper()
+            if re_feriado.search(su):
+                continue
+            if re_dow.search(su):
+                uteis += 1
+        elif isinstance(val, datetime.datetime):
+            if val.weekday() <= 4:
+                uteis += 1
+    return uteis
+
+def calcular_valores(funcionario, horas50, horas100, df_sal, ws,
+                     valor_dia_completo, valor_unidade_2h, valor_h1, valor_h3,
+                     vt_padrao, vt_especial):
+
+    # valor-hora por funcionário
+    valor_hora = 0.0
+    alvo = norm_label(funcionario)
+    matched_nome = None
+    for nome in df_sal.index:
+        if alvo in norm_label(nome) or norm_label(nome) in alvo:
+            matched_nome = nome
+            if 'Valor Hora' in df_sal.columns:
+                valor_hora = float(df_sal.loc[nome, 'Valor Hora'])
+            else:
+                # fallback defensivo
+                valor_hora = float(parse_valor(df_sal.iloc[df_sal.index.get_loc(nome), 1]))
+            break
+
+    # detectar "VALE REFEIÇÃO" especificamente na COLUNA C (após set_index, C -> columns[1])
+    has_vale_refeicao_colC = False
+    if matched_nome is not None and len(df_sal.columns) > 1:
+        col_c_name = df_sal.columns[1]
+        info_c = df_sal.loc[matched_nome, col_c_name]
+        has_vale_refeicao_colC = _has_vale_refeicao_text_(info_c)
+
+    if valor_hora == 0:
+        print(f"  AVISO: Valor-hora para '{funcionario}' não encontrado em salarios.xlsx.")
+
+    h50 = horas50.total_seconds() / 3600.0
+    h100 = horas100.total_seconds() / 3600.0
+
+    v50 = (valor_hora * h50) * 1.5
+    v100 = (valor_hora * h100) * 2.0
+
+    # Calcular dias completos e valores
+    if has_vale_refeicao_colC:
+        dias_completos, valor_dias = verificar_dias_completos_vr(ws, valor_dia_completo)
+        aplica_refeicao_dias = True
+        print(f"  Info: '{funcionario}' com VALE REFEIÇÃO (coluna C) -> {dias_completos} dias completos (Q>=5h).")
+    else:
+        tem_apos_15h, dias_completos, valor_dias = verificar_dias_completos(ws, valor_dia_completo)
+        aplica_refeicao_dias = tem_apos_15h
+
+    qtd_2horas, total_2horas = contar_2horas_mais(ws, valor_unidade_2h)
+    refeicoes_dict = calcular_refeicoes_extras(ws, valor_h1, valor_h3)
+
+    # ---- VALE TRANSPORTE ----
+    dias_uteis = contar_dias_uteis_coluna_a(ws)
+    nome_especial_ok = (norm_label(NOME_ESPECIAL_VT) in alvo) or (alvo in norm_label(NOME_ESPECIAL_VT))
+    valor_vt_unit = vt_especial if nome_especial_ok else vt_padrao
+    vale_transporte = dias_uteis * valor_vt_unit
+
+    resultado = {
+        'NOME DO FUNCIONÁRIO': funcionario,
+        'EXTRAS 50%': formatar_horas(horas50),
+        'TOTAL 50%': v50,
+        'EXTRAS 100%': formatar_horas(horas100),
+        'TOTAL 100%': v100,
+        'DIAS COMPLETOS': dias_completos if aplica_refeicao_dias else 0,
+        'REFEIÇÃO NOTURNA': valor_dias if aplica_refeicao_dias else 0.0,
+        'QTDE 2H+ U': qtd_2horas,
+        'LANCHE': total_2horas,
+        'Contagem Sábado': refeicoes_dict['count_v_h1'],
+        'Sábado': refeicoes_dict['total_v_h1'],
+        'Contagem Domingo': refeicoes_dict['count_w_h3'],
+        'Domingo': refeicoes_dict['total_w_h3'],
+        'Contagem Feriado': refeicoes_dict['count_fer_x_h3'] + refeicoes_dict['count_fer_x_h1'],
+        'Feriado': refeicoes_dict['total_fer_x_h3'] + refeicoes_dict['total_fer_x_h1'],
+        'DIAS ÚTEIS': dias_uteis,
+        'VALE TRANSPORTE': vale_transporte,
+        'TOTAL': v50 + v100 + (valor_dias if aplica_refeicao_dias else 0.0)
+                 + total_2horas + vale_transporte
+    }
+    return resultado
+
+def next_free_name(path_without_ext: str, ext: str) -> str:
+    candidate = f"{path_without_ext}{ext}"
+    i = 2
+    while os.path.exists(candidate):
+        candidate = f"{path_without_ext} ({i}){ext}"
+        i += 1
+    return candidate
+
+def extrair_mes_ano_de_a3(a3_val):
+    import datetime as dt
+    if a3_val is None:
+        return None, None
+    if isinstance(a3_val, dt.datetime):
+        return a3_val.month, a3_val.year
+    s = str(a3_val).strip()
+    m = re.search(r'(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?', s)
+    if m:
+        # Se vier "DD/MM" sem ano, não temos como inferir; segue None
+        if m.group(3):
+            mes = int(m.group(2)); ano = int(m.group(3))
+            if ano < 100: ano += 2000
+            if 1 <= mes <= 12: return mes, ano
+    return None, None
+
+def processar():
+    sal_path = os.path.join(ROOT, "salarios.xlsx")
+    if not os.path.exists(sal_path):
+        print("ERRO: 'salarios.xlsx' não encontrado na mesma pasta.")
+        return
+
+    # Tabela de salários
+    df_sal = pd.read_excel(sal_path)
+    df_sal['Valor Hora'] = parse_valor_hora_coluna(df_sal.iloc[:, 1])
+    df_sal.set_index(df_sal.columns[0], inplace=True)
+
+    wb_sal = load_workbook(sal_path, data_only=True)
+    ws_sal = wb_sal.active
+
+    # Leitura dos parâmetros H1..H5
+    valor_dia_completo = parse_valor(ws_sal['H1'].value)  # também vira valor_h1 (sábado)
+    valor_2h_unidade   = parse_valor(ws_sal['H2'].value)
+    valor_h3           = parse_valor(ws_sal['H3'].value)
+    vt_padrao          = parse_valor(ws_sal['H4'].value)  # VT padrão
+    vt_especial        = parse_valor(ws_sal['H5'].value)  # VT do funcionário especial
+
+    print(f"Valor por dia completo (H1): R$ {valor_dia_completo:.2f}")
+    print(f"Valor por cada '2h+' (H2): R$ {valor_2h_unidade:.2f}")
+    print(f"Valor 'H3' (H3): R$ {valor_h3:.2f}")
+    print(f"VALE TRANSPORTE padrão (H4): R$ {vt_padrao:.2f}")
+    print(f"VALE TRANSPORTE especial (H5): R$ {vt_especial:.2f}")
+
+    valor_h1 = valor_dia_completo  # usado p/ multiplicar Contagem Sábado e 'REFEIÇÃO NOTURNA'
+
+    # Arquivos de ponto
+    candidatos = [f for f in glob.glob(os.path.join(ROOT, "*.xlsx"))
+                  if "ponto" in os.path.basename(f).lower()]
+    arquivos = []
+    for f in candidatos:
+        nome = os.path.basename(f).lower()
+        if nome.startswith("extras calculadas"):
+            continue
+        if nome.endswith("- lido.xlsx") or nome.endswith(" - lido.xlsx"):
+            continue
+        if os.path.basename(f).lower() == "salarios.xlsx":
+            continue
+        arquivos.append(f)
+    if not arquivos:
+        print("Nenhum arquivo de ponto para processar.")
+        return
+
+    dados_relatorio = []
+    first_mes = None
+    first_ano = None
+
+    for caminho in arquivos:
+        print(f"Processando: {os.path.basename(caminho)}")
+        wb = load_workbook(caminho, data_only=True)
+        for idx_ws, ws in enumerate(wb.worksheets):
+            funcionario = ws.title
+
+            # Captura A3 do primeiro funcionário encontrado (primeira aba com A3 válido)
+            if first_mes is None or first_ano is None:
+                try:
+                    a3_val = ws['A3'].value
+                    m, a = extrair_mes_ano_de_a3(a3_val)
+                    if m and a:
+                        first_mes, first_ano = m, a
+                except Exception:
+                    pass
+
+            try:
+                heads = {norm_label(ws[HEAD_U].value), norm_label(ws[HEAD_V].value),
+                         norm_label(ws[HEAD_W].value), norm_label(ws[HEAD_X].value)}
+                if heads != EXPECTED_HEADS:
+                    print(f"  AVISO: Títulos (U1..X1) em '{funcionario}' não batem; seguindo mesmo assim.")
+            except Exception:
+                print(f"  AVISO: '{funcionario}' sem U1..X1 válidos. Considerando 0:00.")
+                horas50 = pd.Timedelta(0)
+                horas100 = pd.Timedelta(0)
+                dados_relatorio.append(
+                    calcular_valores(funcionario, horas50, horas100, df_sal, ws,
+                                     valor_dia_completo, valor_2h_unidade, valor_h1, valor_h3,
+                                     vt_padrao, vt_especial)
+                )
+                continue
+
+            u2, nf_u2 = ws[CELL_U].value, ws[CELL_U].number_format
+            v2, nf_v2 = ws[CELL_V].value, ws[CELL_V].number_format
+            w2, nf_w2 = ws[CELL_W].value, ws[CELL_W].number_format
+            x2, nf_x2 = ws[CELL_X].value, ws[CELL_X].number_format
+            horas50 = cell_to_timedelta(u2, nf_u2)
+            horas100 = (cell_to_timedelta(v2, nf_v2) +
+                        cell_to_timedelta(w2, nf_w2) +
+                        cell_to_timedelta(x2, nf_x2))
+
+            linha = calcular_valores(funcionario, horas50, horas100, df_sal, ws,
+                                     valor_dia_completo, valor_2h_unidade, valor_h1, valor_h3,
+                                     vt_padrao, vt_especial)
+            linha['ARQUIVO FONTE'] = os.path.basename(caminho)
+            dados_relatorio.append(linha)
+
+        base, ext = os.path.splitext(caminho)
+        novo = base + " - LIDO" + ext
+        if os.path.exists(novo):
+            novo = next_free_name(base + " - LIDO", ext)
+        try:
+            os.replace(caminho, novo)
+            print(f"  Renomeado para: {os.path.basename(novo)}")
+        except Exception as e:
+            print(f"  AVISO: não consegui renomear para '... - LIDO.xlsx' ({e}).")
+
+    if not dados_relatorio:
+        print("Nenhum dado processado (relatório não será criado).")
+        return
+
+    # ---------- Monta DataFrame do relatório principal ----------
+    df_rel = pd.DataFrame(dados_relatorio)
+    col_order = ['NOME DO FUNCIONÁRIO', 'EXTRAS 50%', 'TOTAL 50%',
+                 'EXTRAS 100%', 'TOTAL 100%', 'DIAS COMPLETOS',
+                 'REFEIÇÃO NOTURNA', 'QTDE 2H+ U', 'LANCHE',
+                 'Contagem Sábado', 'Sábado',
+                 'Contagem Domingo', 'Domingo',
+                 'Contagem Feriado', 'Feriado',
+                 'DIAS ÚTEIS',
+                 'VALE TRANSPORTE',
+                 'TOTAL', 'ARQUIVO FONTE']
+    df_rel = df_rel[[c for c in col_order if c in df_rel.columns]]
+
+    # ---------- Descobre nomes dos arquivos de saída ----------
+    hoje = datetime.date.today()
+    mes_base = first_mes if first_mes else hoje.month
+    ano_base = first_ano if first_ano else hoje.year
+
+    nome1 = f"VALORES A PAGAR - {mes_base:02d}-{ano_base}.xlsx"
+    nome2 = f"DEPÓSITOS CEARÁ - {MESES_PT.get(mes_base, str(mes_base))} {ano_base}.xlsx"
+
+    out_path1 = os.path.join(ROOT, nome1)
+    out_path2 = os.path.join(ROOT, nome2)
+
+    # Remove se já existir (para sobrescrever com a versão atual)
+    for p in [out_path1, out_path2]:
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception as e:
+                print(f"AVISO: não consegui apagar arquivo existente '{os.path.basename(p)}': {e}")
+
+    formato_moeda = 'R$ #,##0.00'
+
+    # ---------- Grava arquivo 1: VALORES A PAGAR - MM-AAAA.xlsx ----------
+    with pd.ExcelWriter(out_path1, engine='openpyxl') as writer:
+        df_rel.to_excel(writer, index=False, sheet_name='Relatorio')
+        ws_out = writer.sheets['Relatorio']
+
+        header_map = {cell.value: cell.column for cell in ws_out[1]}
+
+        # aplicar formato moeda nas colunas de valores
+        for name in ['TOTAL 50%', 'TOTAL 100%', 'REFEIÇÃO NOTURNA', 'LANCHE',
+                     'Sábado', 'Domingo', 'Feriado',
+                     'VALE TRANSPORTE', 'TOTAL']:
+            if name in header_map:
+                cidx = header_map[name]
+                col_letter = get_column_letter(cidx)
+                for row in range(2, ws_out.max_row + 1):
+                    ws_out[f"{col_letter}{row}"].number_format = formato_moeda
+
+        # auto-largura simples
+        for col_cells in ws_out.columns:
+            length = 0
+            col_letter = col_cells[0].column_letter
+            for cell in col_cells:
+                if cell.value is not None:
+                    length = max(length, len(str(cell.value)))
+            ws_out.column_dimensions[col_letter].width = length + 2
+
+    # ---------- Grava arquivo 2: DEPÓSITOS CEARÁ - Mês Extenso AAAA.xlsx (NOVO LAYOUT) ----------
+    # Função de segurança para obter série existente ou série de zeros
+    def safe_series(name):
+        return df_rel[name] if name in df_rel.columns else pd.Series([0]*len(df_rel))
+
+    # Colunas pedidas (sem B e D) + soma (K+M+O) + Q + TOTAL, com novos rótulos
+    nome_func = safe_series('NOME DO FUNCIONÁRIO')
+    col_C = safe_series('TOTAL 50%')          # moeda
+    col_E = safe_series('TOTAL 100%')         # moeda
+    col_G = safe_series('REFEIÇÃO NOTURNA')   # moeda
+    col_I = safe_series('LANCHE')             # moeda
+
+    col_K = safe_series('Sábado')             # moeda
+    col_M = safe_series('Domingo')            # moeda
+    col_O = safe_series('Feriado')            # moeda
+    soma_KMO = col_K.fillna(0).astype(float) + col_M.fillna(0).astype(float) + col_O.fillna(0).astype(float)
+
+    col_Q = safe_series('VALE TRANSPORTE')    # moeda
+
+    total_deposito = (
+        col_C.fillna(0).astype(float) +
+        col_E.fillna(0).astype(float) +
+        col_G.fillna(0).astype(float) +
+        col_I.fillna(0).astype(float) +
+        soma_KMO.fillna(0).astype(float) +
+        col_Q.fillna(0).astype(float)
+    )
+
+    df_dep = pd.DataFrame({
+        'FUNCIONÁRIOS': nome_func,
+        'EXTRA 50%': col_C,
+        'EXTRA 100%': col_E,
+        'VALE REFEIÇÃO': col_G,
+        'LANCHE EXTRA 50%': col_I,
+        'LANCHE EXTRA 100%': soma_KMO,
+        'VALE TRANSPORTE': col_Q,
+        'TOTAL A DEPOSITAR': total_deposito
+    })
+
+    with pd.ExcelWriter(out_path2, engine='openpyxl') as writer:
+        df_dep.to_excel(writer, index=False, sheet_name='Depósitos')
+        ws_dep = writer.sheets['Depósitos']
+
+        header_map2 = {cell.value: cell.column for cell in ws_dep[1]}
+
+        # Formatação: centralizar tudo; borda fina em todas as células com dados;
+        # última coluna (TOTAL A DEPOSITAR) em negrito; moeda nas colunas monetárias.
+        thin = Side(style="thin", color="000000")
+        border_all = Border(left=thin, right=thin, top=thin, bottom=thin)
+        center = Alignment(horizontal="center", vertical="center")
+
+        # Formatação de moeda para as colunas monetárias (com novos nomes)
+        monetarias_dep = [
+            'EXTRA 50%', 'EXTRA 100%', 'VALE REFEIÇÃO',
+            'LANCHE EXTRA 50%', 'LANCHE EXTRA 100%',
+            'VALE TRANSPORTE', 'TOTAL A DEPOSITAR'
+        ]
+        for name in monetarias_dep:
+            if name in header_map2:
+                idx = header_map2[name]
+                col_letter = get_column_letter(idx)
+                for row in range(2, ws_dep.max_row + 1):
+                    ws_dep[f"{col_letter}{row}"].number_format = formato_moeda
+
+        max_row = ws_dep.max_row
+        max_col = ws_dep.max_column
+
+        # TOTAL GERAL ao final da coluna "TOTAL A DEPOSITAR"
+        if 'TOTAL A DEPOSITAR' in header_map2:
+            total_col_idx = header_map2['TOTAL A DEPOSITAR']
+            total_col_letter = get_column_letter(total_col_idx)
+            last_data_row = max_row  # inclui cabeçalho
+            total_row = last_data_row + 1
+            ws_dep[f"A{total_row}"] = "TOTAL GERAL"
+            ws_dep[f"{total_col_letter}{total_row}"] = f"=SUM({total_col_letter}2:{total_col_letter}{last_data_row})"
+            ws_dep[f"{total_col_letter}{total_row}"].number_format = formato_moeda
+            # Atualiza limites após inserir o total
+            max_row = total_row
+
+        # Auto-largura simples
+        for col_cells in ws_dep.columns:
+            length = 0
+            col_letter = col_cells[0].column_letter
+            for cell in col_cells:
+                if cell.value is not None:
+                    length = max(length, len(str(cell.value)))
+            ws_dep.column_dimensions[col_letter].width = length + 2
+
+        # Aplicar centralização e bordas em todas as células com dados
+        for r in range(1, max_row + 1):
+            for c in range(1, max_col + 1):
+                cell = ws_dep.cell(row=r, column=c)
+                if cell.value is not None and str(cell.value) != "":
+                    cell.alignment = center
+                    cell.border = border_all
+
+        # Deixar a última coluna (TOTAL A DEPOSITAR) em negrito
+        if 'TOTAL A DEPOSITAR' in header_map2:
+            total_idx = header_map2['TOTAL A DEPOSITAR']
+            for r in range(1, max_row + 1):
+                cell = ws_dep.cell(row=r, column=total_idx)
+                cell.font = Font(bold=True)
+
+    print(f"\nRelatórios gerados:")
+    print(f"  1) {os.path.basename(out_path1)}")
+    print(f"  2) {os.path.basename(out_path2)}")
+
+if __name__ == "__main__":
+    try:
+        processar()
+    finally:
+        try:
+            input("\nPressione ENTER para sair...")
+        except Exception:
+            pass
